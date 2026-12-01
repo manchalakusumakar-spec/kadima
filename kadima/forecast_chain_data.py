@@ -26,6 +26,13 @@ FIFO_FALLBACK_MIN_LEFT_SEC=14.0  # never queue when the FIFO wait could overrun 
 # in this window, so the longer wait only delays forecast work, never a trading quote.
 EOD_START=clock(15,30)
 EOD_END=clock(15,40)
+# 01 Dec: a 5-minute wide snapshot that failed ('quote_budget_busy_until_deadline' or
+# 'fresh_engine_spot_unavailable') was simply lost: 5 of 75 on 26 Nov, 3 on 27 Nov, 5 on 30 Nov,
+# so the next slot/reforecast read option-chain data up to 10 minutes old. A failed mark now gets
+# make-up attempts in the following minutes (same 20-40 s window, own 59 s deadline), never past
+# the next 5-minute mark. A make-up runs only after a failure, so on a day with no failures the
+# quote load is unchanged, and a make-up never exceeds what one normal snapshot asks for.
+WIDE_MAKEUP_MINUTES=(1,2,3)
 
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS chain_wide (
@@ -182,6 +189,7 @@ class Collector:
         self.stop_event=threading.Event()
         self.thread=None
         self.attempted=set()
+        self.failed_wide=set()
         self.pruned=None
 
     def start(self):
@@ -211,19 +219,29 @@ class Collector:
         if clock(15,35)<=local.time().replace(tzinfo=None) and self.pruned!=day:
             prune_wide(HF.conn(self.db));self.pruned=day
         minute=local.replace(second=0,microsecond=0)
+        in_window=20<=local.second<40
         wide=(clock(9,15)<=minute.time().replace(tzinfo=None)<=clock(15,30) and
-              minute.minute%5==0 and 20<=local.second<40)
+              minute.minute%5==0 and in_window)
         eod=EOD_START<=local.time().replace(tzinfo=None)<EOD_END
+        self.failed_wide={x for x in getattr(self,'failed_wide',set()) if x[0]==day}
         for name in self.indices:
-            for kind,do in (('wide',wide),('eod',eod)):
+            mark=minute-timedelta(minutes=minute.minute%5)
+            makeup=(in_window and minute.minute%5 in WIDE_MAKEUP_MINUTES and mark.time().replace(tzinfo=None)<clock(15,30) and
+                    (day,name,mark.isoformat()) in self.failed_wide)
+            for kind,do in (('wide',wide or makeup),('eod',eod)):
                 key=(day,name,kind,minute.isoformat() if kind=='wide' else day)
                 if not do or key in self.attempted:continue
                 self.attempted.add(key)
                 deadline=minute+timedelta(seconds=59) if kind=='wide' else local.replace(hour=EOD_END.hour,minute=EOD_END.minute,second=0,microsecond=0)
-                try:self.collect(name,local,deadline,kind=='eod')
+                try:
+                    self.collect(name,local,deadline,kind=='eod')
+                    if kind=='wide' and makeup:
+                        self.failed_wide.discard((day,name,mark.isoformat()))
+                        audit.log('forecast_chain_makeup_saved',index=name,mark=mark.isoformat())
                 except Exception as exc:
+                    if kind=='wide':self.failed_wide.add((day,name,mark.isoformat()))
                     audit.log('forecast_chain_cycle_skipped',index=name,kind=kind,error_type=type(exc).__name__,
-                              error=str(exc)[:80])
+                              error=str(exc)[:80],makeup=bool(kind=='wide' and makeup))
 
     def _poll_when_idle(self,poll,deadline,fallback=None,**kwargs):
         """Low-priority poll, retried while the shared quote budget is busy, until the deadline.
