@@ -35,9 +35,17 @@ from . import forecast_chain_data as FCD
 FORECAST_INDICES = tuple(x for x in os.environ.get('KADIMA_FORECAST_INDICES', 'NIFTY').split(',') if x)
 DB_PATH = os.path.join(DATA_DIR, 'forecast.db')
 HISTORY_DAYS = 90
+# OPEN-BAND v1 (21-Nov-2026): 09:15-10:15 band held the price 53% vs the 68% target -> x1.4.
+OPEN_BAND_MULT = float(os.environ.get('KADIMA_OPEN_BAND_MULT', '1.4'))
+VIX_OPEN = os.environ.get('KADIMA_VIX_OPEN', '1') != '0'   # NSE-VIX v1 26-Nov-2026: India VIX as the 09:15 slot IV
 LOOP_SEC = 5
 ON_TIME_SEC = 120            # generated within 2 min of slot start = on time
 SPOT_FRESH_SEC = 30
+# 07-Dec: the engine's option chain was last polled 254 s before the 11:15 slot was made, so the
+# slot got no ATM IV, its sigma fell back to realised volatility alone and its band came out ~25%
+# narrower (+-43 pts) than the slots around it. A good ATM IV read in the same session at most
+# this many seconds ago is carried over instead (01-Dec 15:15 had the same gap).
+IV_CARRY_SEC = 300
 # A tick can land while this loop is computing (the day forecast runs first), which makes the
 # spot's timestamp slightly newer than the loop's clock. That is fresh, not stale (27 Oct fix).
 SPOT_AHEAD_OK_SEC = 30
@@ -259,6 +267,35 @@ def candle_open(token, start):
     return None
 
 
+AUCTION_MIN_FLAT = 5    # 1-Dec: unchanged 1-minute bars in a row that mark the closing-auction freeze
+
+
+def auction_freeze(token, ts):
+    """(freeze start, last live price) of the closing-auction freeze on ts's day, or None.
+
+    1-Dec: the index stops moving from ~15:15 while the closing auction runs, then jumps to the
+    official close at 15:28-15:30 (+179 on 30-Nov, -96 on 1-Dec). The last live price is what the
+    market actually traded at before the freeze.
+    """
+    lo = ts.replace(hour=15, minute=10, second=0, microsecond=0)
+    hi = ts.replace(hour=15, minute=30, second=0, microsecond=0)
+    rows = storage.conn().execute(
+        'SELECT start_ts, open, high, low, close FROM candles WHERE token=? AND interval=1 AND closed=1 '
+        'AND start_ts>=? AND start_ts<? ORDER BY start_ts', (token, lo.isoformat(), hi.isoformat())).fetchall()
+    run, start, price = 0, None, None
+    for r in rows:
+        vals = (r['open'], r['high'], r['low'], r['close'])
+        if all(M.finite(v) for v in vals) and len(set(vals)) == 1 and (run == 0 or r['close'] == price):
+            if run == 0:
+                start, price = r['start_ts'], r['close']
+            run += 1
+            if run >= AUCTION_MIN_FLAT:
+                return _dt(start), price
+        else:
+            run = 0
+    return None
+
+
 def actual_at(token, ts, now):
     """(price, source) at a 5-minute mark: close of the bar ending exactly there.
 
@@ -266,6 +303,16 @@ def actual_at(token, ts, now):
     target bar (scorable), or PROVISIONAL for the last stored price of a bar that never
     closed (display only: a bar closes on the next tick, which may never come).
     """
+    if (ts.hour, ts.minute) == (15, 30):
+        fz = auction_freeze(token, ts)
+        if fz is not None:      # 1-Dec: score the close at the last live price before the auction freeze
+            return fz[1], 'closed_1m'
+        # 05-Nov: the index freezes from ~15:24 and the 15:29 bar jumps to the official close set by
+        # the closing auction (+79 on 3-Nov, +49 on 4-Nov). Score 15:30 on the last continuous price
+        # (close of the 15:28 one-minute bar) so the auction print does not count as a forecast miss.
+        a = candle_close(token, ts - timedelta(minutes=2), 1)
+        if a is not None:
+            return a, 'closed_1m'
     a = candle_close(token, ts - timedelta(minutes=5), 5)
     if a is not None:
         return a, 'closed_5m'
@@ -475,6 +522,8 @@ class HourlyForecaster:
             if slot and name == 'NIFTY':
                 from . import nifty_breadth             # shadow record only; never alters a forecast
                 nifty_breadth.observe(conn(self.db), name, M.slot_label(slot[0]), now)
+                from . import index_breadth             # shadow only: NIFTY/BANKNIFTY/BANKEX constituents (8-Nov)
+                index_breadth.observe_all(conn(self.db), M.slot_label(slot[0]), now)
 
     def _live_inputs(self, st, now):
         """Spot (if fresh), ATM IV and Bull Shield from engine memory. No broker calls.
@@ -512,9 +561,31 @@ class HourlyForecaster:
                 iv = sum(ivs) / len(ivs) if ivs else None
             except Exception:                           # noqa: BLE001
                 iv = None
+        iv = self._carry_iv(st, now, spot, iv)
         shield_dir = st.direction if st.direction in ('CE', 'PE') else None
         shield_score = st.score if shield_dir else None
+        if (now.hour, now.minute) < (9, 20):
+            # 11-Nov: before 09:20 the Shield still holds the previous session's seeded value
+            # (first live score of the day lands at 09:20), so the 09:15 forecasts ignore it.
+            shield_dir, shield_score = None, None
         return spot, iv, shield_dir, shield_score
+
+    def _carry_iv(self, st, now, spot, iv):
+        """Remember the last good ATM IV per index; when this read has none (option chain not
+        polled in the last 60 s) but the spot is fresh, reuse one read at most IV_CARRY_SEC ago
+        on the same day. Never invents an IV: no recent good read -> None, as before."""
+        carry = getattr(self, '_iv_carry', None)
+        if carry is None:
+            carry = self._iv_carry = {}
+        key = id(st)
+        if iv is not None and M.finite(iv):
+            carry[key] = (iv, now)
+            return iv
+        last = carry.get(key)
+        if spot and last is not None and last[1].date() == now.date() \
+                and 0 <= (now - last[1]).total_seconds() <= IV_CARRY_SEC:
+            return last[0]
+        return None
 
     def ensure_forecast(self, name, st, slot, now):
         start, end = slot
@@ -537,34 +608,9 @@ class HourlyForecaster:
             iv, shield_dir, shield_score = None, None, None
             if anchor is None:
                 return None
-        made = self.generate(name, token, day, slot, anchor, late, now,
+        return self.generate(name, token, day, slot, anchor, late, now,
                              atm_iv=iv, shield_dir=shield_dir, shield_score=shield_score,
                              day_move=None if late else self._day_move(name, day, slot, anchor))
-        if not late:
-            self._orb_shadow(name, token, day, label, t0, now)
-        return made
-
-    def _orb_shadow(self, name, token, day, label, t0, now):
-        """05-Nov (shadow only): record the opening-range breakout / closing-fade lean for this
-        slot in its own table so it can be scored live. It never changes the forecast, its band,
-        the weights or anything trading reads, and any error here is logged and ignored."""
-        try:
-            from . import forecast_orb as ORB
-            if name != 'NIFTY' or (label not in ORB.ORB_SLOTS and label != ORB.FADE_SLOT):
-                return None
-            o, h, lo, c = ([None] * M.BARS_PER_DAY for _ in range(4))
-            for start, bo, bh, bl, bc in history_rows(token, t0, days=1, db=self.db):
-                j = ((start.hour * 60 + start.minute) - (9 * 60 + 15)) // M.STEP_MIN
-                if start.date() == day and 0 <= j < M.BARS_PER_DAY:
-                    o[j], h[j], lo[j], c[j] = bo, bh, bl, bc
-            ln = ORB.lean_for(label, o, h, lo, c)
-            if ORB.record(conn(self.db), day.isoformat(), name, ln, now.isoformat()):
-                audit.log('hourly_forecast_orb_shadow', index=name, slot=label, lean=ln.lean,
-                          rule=ln.rule, ref=round(ln.ref, 2), why=ln.why, version=ORB.VERSION)
-            return ln
-        except Exception as exc:                        # noqa: BLE001 - shadow only, never block
-            audit.log('hourly_forecast_orb_shadow_error', index=name, slot=label, error=str(exc)[:200])
-            return None
 
     def _day_move(self, name, day, slot, anchor):
         """Expected move of the day path in force over this slot (None if there is no day path)."""
@@ -592,6 +638,13 @@ class HourlyForecaster:
         params = load_params(name, self.db)
         step = INDICES[name].strike_step if name in INDICES else 50
         oi = oi_features(name, t0, step)
+        iv_source = 'atm_iv' if atm_iv is not None else None
+        if atm_iv is None and start == (9, 15) and VIX_OPEN:   # NSE-VIX v1 26-Nov-2026 (trader: use NSE data)
+            try:
+                from . import nse_daily
+                atm_iv, iv_source = nse_daily.vix_for_forecast(now)
+            except Exception:                           # noqa: BLE001 - optional input, never blocks a slot
+                atm_iv, iv_source = None, None
         f = M.make_forecast(days, di, i, n, anchor, as_of=day, tod=self._tod_cache[key],
                             params=params, atm_iv=atm_iv, shield_dir=shield_dir,
                             shield_score=shield_score, oi=oi, day_move=day_move)
@@ -600,6 +653,13 @@ class HourlyForecaster:
                       reason='insufficient_history_or_volatility')
             return None
         label = M.slot_label(start)
+        if iv_source:
+            f.inputs['iv_source'] = iv_source
+        vix_sized = str(iv_source or '').startswith('india_vix')   # NSE-VIX v1 26-Nov-2026: VIX sizes the 09:15 band
+        if start == (9, 15) and OPEN_BAND_MULT != 1.0 and not vix_sized:   # OPEN-BAND v1 21-Nov-2026 (trader approved)
+            f.points = [(k, m, m + (u - m) * OPEN_BAND_MULT, m - (m - lo) * OPEN_BAND_MULT)
+                        for k, m, u, lo in f.points]
+            f.band_pts = round(f.band_pts * OPEN_BAND_MULT, 2)
         c = conn(self.db)
         with c:
             c.execute('INSERT OR IGNORE INTO hourly_forecasts (day,index_name,slot,slot_end,steps,'
@@ -712,7 +772,23 @@ class HourlyForecaster:
         audit.log('hourly_forecast_incomplete', index=r['index_name'], day=r['day'], slot=r['slot'],
                   unverified_k=missing)
 
+    def _auction_slot(self, r):
+        """1-Dec: a 15:15 slot inside the closing-auction freeze is kept for display only:
+        status 'auction', unscored and out of calibration."""
+        token = INDICES[r['index_name']].token if r['index_name'] in INDICES else None
+        if token is None or auction_freeze(token, _slot_dt(datetime.fromisoformat(r['day']), (15, 30))) is None:
+            return False
+        c = conn(self.db)
+        with c:
+            c.execute("UPDATE hourly_forecasts SET status='auction', finalized_at=? WHERE day=? AND "
+                      "index_name=? AND slot=? AND status='live'",
+                      (now_ist().isoformat(), r['day'], r['index_name'], r['slot']))
+        audit.log('hourly_forecast_auction', index=r['index_name'], day=r['day'], slot=r['slot'])
+        return True
+
     def finalize(self, r, pts):
+        if r['slot'] == '15:15' and self._auction_slot(r):
+            return
         if not pts or not all(verified(p) for p in pts):
             return self.mark_incomplete(r, pts)
         c = conn(self.db)
@@ -989,3 +1065,114 @@ def allowed_strike(name, engine, direction, strike):
         return None
     side = opts['ce'] if direction == 'CE' else opts['pe'] if direction == 'PE' else []
     return next((r for r in side if r['strike'] == strike and r['available']), None)
+
+
+# ---------------------------------------------------------------- LSMA25-VIEW (20-Nov-2026, trader approved)
+# Display only. Adds an LSMA 25 (5-minute closes) line to the forecast page and judges the
+# forecast path against it. Nothing here is written to forecast.db, and nothing here is read by
+# scoring, calibration, the model's self-learning, stop-losses, the no-trade zone or any order code.
+LSMA_N = 25
+LSMA_FAST_N = 9             # 21-Nov-2026: fast line beside LSMA 25 (display only)
+LSMA_BAND_PTS = 15.0          # NIFTY; bigger indices scale with price (15 x spot / 25000, min 15)
+_lsma_cache = {}
+
+
+def _lsma_series(token, until, days=35, n=LSMA_N):
+    """{bar end datetime: LSMA 25 value} from closed 5-minute candles before `until`."""
+    rows = history_rows(token, until, days=days)
+    closes = [r[4] for r in rows]
+    out = {}
+    mx = (n - 1) / 2
+    sxx = sum((x - mx) ** 2 for x in range(n))
+    for i in range(n - 1, len(rows)):
+        w = closes[i - n + 1:i + 1]
+        my = sum(w) / n
+        slope = sum((x - mx) * (y - my) for x, y in enumerate(w)) / sxx
+        out[rows[i][0] + timedelta(minutes=M.STEP_MIN)] = my + slope * ((n - 1) - mx)
+    return out
+
+
+def _lsma_band(name, spot):
+    if name == 'NIFTY' or not M.finite(spot):
+        return LSMA_BAND_PTS
+    return max(LSMA_BAND_PTS, LSMA_BAND_PTS * spot / 25000.0)
+
+
+def _lsma_stats(pairs, band):
+    if not pairs:
+        return dict(lsma_n=0)
+    miss = [abs(f - l) for f, l in pairs]
+    return dict(lsma_n=len(miss), lsma_mae=round(sum(miss) / len(miss), 2),
+                lsma_within=round(100.0 * sum(1 for m in miss if m <= band) / len(miss), 1))
+
+
+def _lsma_decorate(out, name, db=None):
+    if name not in INDICES:
+        return
+    token = INDICES[name].token
+    day = out['day']
+    now = _dt(out['now'])
+    until = min(now, _dt(f'{day}T15:31:00+05:30'))
+    key = (name, day, db)
+    hit = _lsma_cache.get(key)
+    if hit and time.monotonic() - hit[0] < 60:
+        L, L9 = hit[1]
+    else:
+        L = _lsma_series(token, until)
+        L9 = _lsma_series(token, until, days=10, n=LSMA_FAST_N)
+        _lsma_cache.clear() if len(_lsma_cache) > 8 else None
+        _lsma_cache[key] = (time.monotonic(), (L, L9))
+    spot = (out.get('live') or {}).get('price')
+    if not M.finite(spot):
+        spot = L[max(L)] if L else None
+    band = _lsma_band(name, spot)
+    today = []
+    for s in out.get('slots') or []:
+        pairs = []
+        for p in s.get('points') or []:
+            v = L.get(_dt(p['ts']))
+            p['lsma25'] = None if v is None else round(v, 2)
+            v9 = L9.get(_dt(p['ts']))
+            p['lsma9'] = None if v9 is None else round(v9, 2)
+            if v is not None and p.get('actual') is not None and p.get('actual_source') != 'provisional':
+                pairs.append((p['forecast'], v))
+        if s.get('status') == 'final' and pairs:
+            s['lsma_score'] = dict(_lsma_stats(pairs, band), band_pts=band)
+            if not s.get('late'):
+                today.extend(pairs)
+    dp = out.get('day_path')
+    if isinstance(dp, dict):
+        for p in dp.get('points') or []:
+            v = L.get(_dt(p['ts']))
+            p['lsma25'] = None if v is None else round(v, 2)
+            v9 = L9.get(_dt(p['ts']))
+            p['lsma9'] = None if v9 is None else round(v9, 2)
+    sc = out.get('scorecard') or {}
+    if isinstance(sc.get('today'), dict):
+        sc['today'].update(_lsma_stats(today, band))
+    if isinstance(sc.get('last_30_days'), dict):
+        since = (_dt(f'{day}T09:00:00+05:30').date() - timedelta(days=30)).isoformat()
+        pairs = []
+        for r in conn(db).execute(
+                "SELECT p.ts, p.forecast FROM hourly_forecast_points p JOIN hourly_forecasts f "
+                "ON f.day=p.day AND f.index_name=p.index_name AND f.slot=p.slot "
+                "WHERE p.index_name=? AND f.status='final' AND f.late=0 AND p.day>=? AND p.day<=? "
+                "AND p.actual IS NOT NULL AND (p.actual_source IS NULL OR p.actual_source!='provisional')",
+                (name, since, day)):
+            v = L.get(_dt(r['ts']))
+            if v is not None:
+                pairs.append((r['forecast'], v))
+        sc['last_30_days'].update(_lsma_stats(pairs, band))
+    out['lsma'] = dict(n=LSMA_N, fast_n=LSMA_FAST_N, interval_min=M.STEP_MIN, band_pts=band, note='Display only')
+
+
+_view_base = view
+
+
+def view(name, day=None, engine=None, now=None, db=None):     # noqa: F811 - LSMA25-VIEW wrapper
+    out = _view_base(name, day, engine=engine, now=now, db=db)
+    try:
+        _lsma_decorate(out, name, db)
+    except Exception as exc:                                    # noqa: BLE001 - never break the page
+        audit.log('lsma_view_error', index=name, error=str(exc)[:200])
+    return out

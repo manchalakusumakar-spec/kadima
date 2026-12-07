@@ -556,6 +556,8 @@ def make_forecast(days, di, i, n, anchor, *, as_of, tod=None, params=None,
     p_model = norm_cdf(mean[-1] / sd[-1]) if sd[-1] > 0 else 0.5
     p_raw = 0.5 * p_model + 0.5 * an.up_frac if use_an else p_model
     p = 0.5 if params.get('band_only') else clip(0.5 + params['prob_c'] * (p_raw - 0.5), 0.05, 0.95)
+    if mean[-1] * (p - 0.5) < 0:
+        p = 0.5    # 1-Dec: the analog vote may not flip the label against the projected move (reads FLAT)
     direction = 'UP' if p >= 0.5 + FLAT_BAND else 'DOWN' if p <= 0.5 - FLAT_BAND else 'FLAT'
     end = points[-1][1]
     return Forecast(
