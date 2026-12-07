@@ -41,6 +41,11 @@ VIX_OPEN = os.environ.get('KADIMA_VIX_OPEN', '1') != '0'   # NSE-VIX v1 26-Nov-2
 LOOP_SEC = 5
 ON_TIME_SEC = 120            # generated within 2 min of slot start = on time
 SPOT_FRESH_SEC = 30
+# 07-Dec: the engine's option chain was last polled 254 s before the 11:15 slot was made, so the
+# slot got no ATM IV, its sigma fell back to realised volatility alone and its band came out ~25%
+# narrower (+-43 pts) than the slots around it. A good ATM IV read in the same session at most
+# this many seconds ago is carried over instead (01-Dec 15:15 had the same gap).
+IV_CARRY_SEC = 300
 # A tick can land while this loop is computing (the day forecast runs first), which makes the
 # spot's timestamp slightly newer than the loop's clock. That is fresh, not stale (27 Oct fix).
 SPOT_AHEAD_OK_SEC = 30
@@ -556,6 +561,7 @@ class HourlyForecaster:
                 iv = sum(ivs) / len(ivs) if ivs else None
             except Exception:                           # noqa: BLE001
                 iv = None
+        iv = self._carry_iv(st, now, spot, iv)
         shield_dir = st.direction if st.direction in ('CE', 'PE') else None
         shield_score = st.score if shield_dir else None
         if (now.hour, now.minute) < (9, 20):
@@ -563,6 +569,23 @@ class HourlyForecaster:
             # (first live score of the day lands at 09:20), so the 09:15 forecasts ignore it.
             shield_dir, shield_score = None, None
         return spot, iv, shield_dir, shield_score
+
+    def _carry_iv(self, st, now, spot, iv):
+        """Remember the last good ATM IV per index; when this read has none (option chain not
+        polled in the last 60 s) but the spot is fresh, reuse one read at most IV_CARRY_SEC ago
+        on the same day. Never invents an IV: no recent good read -> None, as before."""
+        carry = getattr(self, '_iv_carry', None)
+        if carry is None:
+            carry = self._iv_carry = {}
+        key = id(st)
+        if iv is not None and M.finite(iv):
+            carry[key] = (iv, now)
+            return iv
+        last = carry.get(key)
+        if spot and last is not None and last[1].date() == now.date() \
+                and 0 <= (now - last[1]).total_seconds() <= IV_CARRY_SEC:
+            return last[0]
+        return None
 
     def ensure_forecast(self, name, st, slot, now):
         start, end = slot
