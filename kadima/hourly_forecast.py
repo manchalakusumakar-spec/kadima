@@ -46,6 +46,29 @@ SPOT_FRESH_SEC = 30
 # narrower (+-43 pts) than the slots around it. A good ATM IV read in the same session at most
 # this many seconds ago is carried over instead (01-Dec 15:15 had the same gap).
 IV_CARRY_SEC = 300
+# 15-Dec: the engine's _dte() is floored at 0.5 day, so on expiry day it says "half a day left"
+# all session long. The expiring ATM option's premium then implies an IV that sinks through the
+# afternoon (15-Dec: ~16% at 10:15, ~5% at 14:15, below the 3% floor at 15:15 -> no IV), which
+# narrowed the expiry-afternoon bands (01-Dec and 08-Dec too). For the forecast's ATM-IV read
+# only, the half day is scaled by the share of the session still left. _dte() itself is engine
+# code that trading uses and is not changed.
+SESSION_MIN = 375                   # 09:15-15:30
+EXPIRY_MIN_LEFT_FLOOR = 5
+
+
+def expiry_day_iv_days(days, now):
+    """Days to expiry for the forecast's ATM-IV solve. Unchanged unless the engine reports
+    its expiry-day floor (<= 0.5 day); then 0.5 x the share of the session still to run."""
+    try:
+        if days is None or days > 0.5:
+            return days
+        left = (15 * 60 + 30) - (now.hour * 60 + now.minute + now.second / 60.0)
+        left = min(SESSION_MIN, max(EXPIRY_MIN_LEFT_FLOOR, left))
+        return 0.5 * left / SESSION_MIN
+    except Exception:                                   # noqa: BLE001 - never blocks a read
+        return days
+
+
 # A tick can land while this loop is computing (the day forecast runs first), which makes the
 # spot's timestamp slightly newer than the loop's clock. That is fresh, not stale (27 Oct fix).
 SPOT_AHEAD_OK_SEC = 30
@@ -550,6 +573,7 @@ class HourlyForecaster:
             try:
                 from .greeks import implied_vol_and_greeks
                 days = self.engine._dte(st) if hasattr(self.engine, '_dte') else 1.0
+                days = expiry_day_iv_days(days, now)
                 step = chain.index.strike_step
                 atm = round(spot / step) * step
                 ivs = []
