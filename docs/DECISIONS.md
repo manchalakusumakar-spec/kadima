@@ -112,3 +112,16 @@ worse (band wider than needed). Day forecast and later slots unchanged (VIX wide
 Switches: `KADIMA_VIX_OPEN=0` (off), `KADIMA_VIX_IV_SCALE`. Rollback:
 `deploy/release-20261126-nse-vix/deploy_nse_vix_20261126.sh --rollback`.
 **Next candidate (not done):** later slots blend ATM IV 50/50 and over-cover (Nov live 76% vs ~69% target).
+
+## 2026-12-15 — Day forecast FLAT calls: tune checked, NOT built
+
+**Request (trader, 15-Dec):** "fine tune it" -> chose "Day FLAT calls" (day forecast FLAT on 15 sessions in a row).
+**Test:** the live day model (current weights, live `hourly_forecast_model.py`) re-run at 09:20 on 422 NIFTY sessions
+(25-Nov-2024 .. 15-Dec-2026), read-only (`tools/replay_day_direction_20261215.py`, `tools/analyze_day_direction_20261215.py`).
+No live IV / Bull Shield / option-chain inputs (not stored historically).
+**Result:** nothing the model knows at 09:20 predicts the rest of the day. Direction hit rate of every candidate
+call rule is 49-53% over all 422 days: model probability 51%, model+similar-days 50%, similar-days 51%, trend 51%,
+technicals 53%, gap 53%, previous day 52%, first candle 51%; all correlations |t| < 2. Rules that looked good in the
+first half reverse in the second (similar-days 58% -> 45%, last 60 days 38%). Median day move after 09:20 is 0.36%.
+**Decision:** keep FLAT (no direction call) for the day forecast; lowering the threshold would give coin-flip
+UP/DOWN calls and tilt the band your stops follow. Confirms the 20-Nov finding on a larger sample.
