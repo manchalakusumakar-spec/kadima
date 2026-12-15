@@ -1,0 +1,31 @@
+ITEM: 20261215-forecast-autofix  (FORECAST EXPIRY-DAY ATM IV + 07-DEC IV CARRY)
+
+WHAT: kadima/hourly_forecast.py only.
+  (a) Expiry day: engine._dte() is floored at 0.5 day, so the forecast solved the expiring ATM option's
+      IV for "half a day left" all session. The IV sank through the afternoon and at 15:15 fell under
+      the model's 3% floor -> no IV (01-Dec, 08-Dec, 15-Dec). The forecast's IV read now uses
+      0.5 x (session minutes left / 375). Non-expiry days unchanged. engine._dte() NOT changed.
+  (b) PR #69 (07-Dec): when the chain read is stale, reuse a good ATM IV read <= 300 s old.
+  No Gamma Blast, CAS, Shield, stop-loss, order, login or weight change. No other index logic touched.
+
+EFFECT TO KNOW: expiry-afternoon hourly bands get wider (replay avg +-58 -> +-73 pts), so stop
+  distances that follow the band move with them on expiry afternoons.
+
+WHY / REPLAY: 18 slots (10:15-15:15 of 01/08/15-Dec, DB copies): coverage 0.639 -> 0.741, ends inside
+  band 11 -> 13, direction hits 7 -> 8, centre-line MAE 40.5 -> 40.5. Not worse on any measure.
+
+PR: https://github.com/manchalakusumakar-spec/kadima/pull/70  (branch claude/forecast-autofix-20261215,
+  includes PR #69 https://github.com/manchalakusumakar-spec/kadima/pull/69)
+
+FILES (before = current live sha256; BEFORE.allowed):
+  kadima/hourly_forecast.py  before 508c8a88e6715a14a08bb0efa8d78fb928f8c4ce056d15be9bd99bba953b9eba
+                             after  2d250182f1d95e115c802c26b87ccf9ae1ee33272d6845348bf9e6261596acb0
+  (gates also require live hourly_forecast_model.py 373fca5d..., day_forecast.py 463770df...,
+   live_forecast.py 97f58cfe...)
+RESTART: kadima
+TEST: bash run_test.sh   (temp copy of live code + this file, temp DATA_DIR: test_forecast_autofix_20261215
+  14 checks, _20261207, test_hourly_forecast). Full suite result is in the PR.
+DEPLOY: bash deploy.sh --no-restart      ROLLBACK: bash deploy.sh --rollback
+
+approval: standing approval for forecast BUG/DATA fixes, Kusumakar 5-Dec-2026; installs only at the 08:00
+  deploy after his YES. (He also answered "OK" on 15-Dec to queueing the PR #69 IV fix, which this includes.)
