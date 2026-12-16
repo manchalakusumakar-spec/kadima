@@ -50,10 +50,17 @@ class TickFeed:
 
     # ------------------------------------------------------------ subscription
     def subscribe(self, exchange_type: int, tokens: list[str]) -> None:
-        self._subs.setdefault(str(exchange_type), []).extend(tokens)
+        cur = self._subs.setdefault(str(exchange_type), [])
+        for t in tokens:                # 16-Dec: never hold a token twice
+            if t not in cur:
+                cur.append(t)
 
     def _token_list(self) -> list[dict]:
-        return [{"exchangeType": int(k), "tokens": v}
+        # 16-Dec: hand out COPIES. SmartWebSocketV2.subscribe stores the list it is
+        # given and later .extend()s it with the next request's list; when both were
+        # our own list it extended itself, doubling the subscription on every repeat
+        # on_open (16 -> 19,244 tokens) until the broker refused the socket at 14:30.
+        return [{"exchangeType": int(k), "tokens": list(dict.fromkeys(v))}
                 for k, v in self._subs.items() if v]
 
     # ------------------------------------------------------------- ws handlers
