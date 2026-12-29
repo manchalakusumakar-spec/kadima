@@ -1,0 +1,32 @@
+ITEM: 20261229-forecast-autofix  (FORECAST: UNCLOSED BAR AFTER A FEED RECONNECT FROZE THE DAY PATH)
+
+WHAT: kadima/hourly_forecast.py only (forecast code). actual_at() scores an unclosed 5-min bar as
+  'sealed_5m' once a 1-min bar starting at or after its end (same day) has closed. Before that, and
+  when nothing closed after it, the bar stays 'provisional' as before.
+  No Gamma Blast, CAS, Shield, stop-loss, order, login or weight change. candles.py / feed.py
+  (shared with trading) NOT touched. No other index logic touched.
+
+WHY: 29-Dec 09:49:56 the tick feed reconnected (feed_stopped -> feed_started 09:50:09). The NIFTY
+  09:45 5-min bar was never marked closed, so the 09:50 point stayed 'provisional' all day. The day
+  path judges candles in order and froze: no day reforecast after 09:45 (not even the hourly
+  milestones) while NIFTY fell ~240 pts (the path in force ended up to 243 pts away). The 09:15 hourly
+  slot was marked 'incomplete' (unscored).
+
+REPLAY 29-Dec (DB copies, no live engine): day reforecasts 2 -> 24; day path in force mean miss
+  128.4 -> 12.6 pts (worst 223.9 -> 44.0); 09:15 slot incomplete -> scored. Not worse on any measure.
+
+PR: https://github.com/manchalakusumakar-spec/kadima/pull/72  (draft, branch claude/forecast-autofix-20261229)
+
+FILES (before = current live sha256):
+  kadima/hourly_forecast.py  before 5bcb9a8f99df138474c96e8dd300c3755998b79388c305e777db725f3263c2bb
+                             after  057b98ce3623d58e41dd19dcb6dd5ba345c5c9f8f7c3121bf2f7d69ad3abf65d
+  (gates also require live hourly_forecast_model.py 373fca5d..., day_forecast.py 463770df...,
+   live_forecast.py d559a256...)
+RESTART: kadima
+TEST: bash run_test.sh   (temp copy of live code + this file, temp DATA_DIR: test_forecast_autofix_20261229
+  12 checks (5 fail on the live file), test_hourly_forecast, test_forecast_manual_buy). Full suite (19
+  forecast suites) result is in the PR.
+DEPLOY: bash deploy.sh --no-restart      ROLLBACK: bash deploy.sh --rollback
+
+approval: standing approval for forecast BUG/DATA fixes, Kusumakar 5-Dec-2026; installs only at the 08:00
+  deploy after his YES.
