@@ -41,41 +41,17 @@ VIX_OPEN = os.environ.get('KADIMA_VIX_OPEN', '1') != '0'   # NSE-VIX v1 26-Nov-2
 LOOP_SEC = 5
 ON_TIME_SEC = 120            # generated within 2 min of slot start = on time
 SPOT_FRESH_SEC = 30
-# 07-Dec: the engine's option chain was last polled 254 s before the 11:15 slot was made, so the
-# slot got no ATM IV, its sigma fell back to realised volatility alone and its band came out ~25%
-# narrower (+-43 pts) than the slots around it. A good ATM IV read in the same session at most
-# this many seconds ago is carried over instead (01-Dec 15:15 had the same gap).
-IV_CARRY_SEC = 300
-# 15-Dec: the engine's _dte() is floored at 0.5 day, so on expiry day it says "half a day left"
-# all session long. The expiring ATM option's premium then implies an IV that sinks through the
-# afternoon (15-Dec: ~16% at 10:15, ~5% at 14:15, below the 3% floor at 15:15 -> no IV), which
-# narrowed the expiry-afternoon bands (01-Dec and 08-Dec too). For the forecast's ATM-IV read
-# only, the half day is scaled by the share of the session still left. _dte() itself is engine
-# code that trading uses and is not changed.
-SESSION_MIN = 375                   # 09:15-15:30
-EXPIRY_MIN_LEFT_FLOOR = 5
-
-
-def expiry_day_iv_days(days, now):
-    """Days to expiry for the forecast's ATM-IV solve. Unchanged unless the engine reports
-    its expiry-day floor (<= 0.5 day); then 0.5 x the share of the session still to run."""
-    try:
-        if days is None or days > 0.5:
-            return days
-        left = (15 * 60 + 30) - (now.hour * 60 + now.minute + now.second / 60.0)
-        left = min(SESSION_MIN, max(EXPIRY_MIN_LEFT_FLOOR, left))
-        return 0.5 * left / SESSION_MIN
-    except Exception:                                   # noqa: BLE001 - never blocks a read
-        return days
-
-
 # A tick can land while this loop is computing (the day forecast runs first), which makes the
 # spot's timestamp slightly newer than the loop's clock. That is fresh, not stale (27 Oct fix).
 SPOT_AHEAD_OK_SEC = 30
 FINALIZE_GIVE_UP_SEC = 900   # 15 min after the slot: score it, or mark it incomplete
 # 2026-10-20 scoring integrity: only a closed candle that starts exactly at the target bar
 # may enter accuracy scoring. A provisional (unclosed) value is shown, never scored.
-VERIFIED_SOURCES = ('closed_5m', 'closed_1m')
+# 29-Dec: a feed reconnect (09:49:56-09:50:09) left the 09:45 bar unclosed for good. A bar the
+# market has traded past (a later one-minute bar of the same session has closed) can no longer
+# change: its stored close is final and scored as SEALED_5M.
+SEALED_5M = 'sealed_5m'
+VERIFIED_SOURCES = ('closed_5m', 'closed_1m', SEALED_5M)
 PROVISIONAL = 'provisional'
 # A closed candle this many points or more from the path in force publishes a revised
 # path (display only). The original rows stay as issued and remain the only thing scored.
@@ -270,6 +246,18 @@ def candle_close(token, start, interval, closed_only=True):
     return r['close'] if r and M.finite(r['close']) else None
 
 
+def bar_sealed(token, start, interval):
+    """True when a one-minute bar starting at or after this bar's end, on the same day, has closed:
+    ticks have arrived past the bar, so its stored close is final even though the bar itself was
+    never marked closed (29-Dec: the feed reconnected at 09:49:56 and the builders started over)."""
+    end = start + timedelta(minutes=interval)
+    r = storage.conn().execute(
+        'SELECT 1 FROM candles WHERE token=? AND interval=1 AND closed=1 AND start_ts>=? AND start_ts<? LIMIT 1',
+        (token, end.isoformat(), (start.replace(hour=0, minute=0, second=0, microsecond=0)
+                                  + timedelta(days=1)).isoformat())).fetchone()
+    return r is not None
+
+
 def candle_bar(token, start):
     """The 5-minute bar starting at `start` for the panel's candles (display only)."""
     r = storage.conn().execute(
@@ -323,7 +311,8 @@ def actual_at(token, ts, now):
     """(price, source) at a 5-minute mark: close of the bar ending exactly there.
 
     source is 'closed_5m' / 'closed_1m' for a closed candle starting exactly at the
-    target bar (scorable), or PROVISIONAL for the last stored price of a bar that never
+    target bar (scorable), SEALED_5M for an unclosed 5-minute bar the market has already
+    traded past (scorable, 29-Dec), or PROVISIONAL for the last stored price of a bar that never
     closed (display only: a bar closes on the next tick, which may never come).
     """
     if (ts.hour, ts.minute) == (15, 30):
@@ -343,8 +332,10 @@ def actual_at(token, ts, now):
     if a is not None:
         return a, 'closed_1m'
     if now >= ts + timedelta(seconds=60):
-        a = (candle_close(token, ts - timedelta(minutes=5), 5, closed_only=False)
-             or candle_close(token, ts - timedelta(minutes=1), 1, closed_only=False))
+        a = candle_close(token, ts - timedelta(minutes=5), 5, closed_only=False)
+        if a is not None and bar_sealed(token, ts - timedelta(minutes=5), 5):
+            return a, SEALED_5M
+        a = a or candle_close(token, ts - timedelta(minutes=1), 1, closed_only=False)
         if a is not None:
             return a, PROVISIONAL
     return None, None
@@ -470,6 +461,51 @@ def recalibrate_index(index_name, db=None, eval_slots=None):
     return params, decision, change
 
 
+# ROOM-SHADOW v1 25-Dec-2026 (trader approved): record-only inputs logged next to each NIFTY slot.
+# Never alters a forecast, band, stop or trade. 5-year NIFTY backtest (5-min bars, 2021-11..2026-11):
+# 80% of next-60-min moves stayed within 0.75-0.78 x ATR14 x sqrt(bars) (stable train/test); days that
+# had used >=80% of ADR14 by 11:00 extended further (median 61 vs 49 pts), i.e. a trend-day flag.
+ROOM_K80 = 0.75
+ROOM_K90 = 1.01
+
+
+def room_shadow(days, di, i, n, projected_pts):
+    bars = []
+    for d in days[max(0, di - 2):di]:
+        bars += [(h, lo, c) for h, lo, c in zip(d.highs, d.lows, d.closes) if None not in (h, lo, c)]
+    t = days[di]
+    bars += [(h, lo, c) for h, lo, c in zip(t.highs[:i], t.lows[:i], t.closes[:i]) if None not in (h, lo, c)]
+    if len(bars) < 20:
+        return None
+    atr, prev = None, None
+    for h, lo, c in bars[-60:]:
+        tr = h - lo if prev is None else max(h - lo, abs(h - prev), abs(lo - prev))
+        atr = tr if atr is None else (atr * 13 + tr) / 14
+        prev = c
+    root = math.sqrt(max(1, n))
+    band80, band90 = ROOM_K80 * atr * root, ROOM_K90 * atr * root
+    need = abs(projected_pts or 0.0)
+    out = dict(atr5=round(atr, 2), steps=n, band80_pts=round(band80, 1), band90_pts=round(band90, 1),
+               need_pts=round(need, 1), room_pct=round(100 * need / band80, 0) if band80 else None,
+               room='ok' if need <= band80 else ('stretched' if need <= band90 else 'low'))
+    rngs = []
+    for d in days[:di][::-1]:
+        hs = [x for x in d.highs if x is not None]
+        ls = [x for x in d.lows if x is not None]
+        if len(hs) >= 60 and len(ls) >= 60:
+            rngs.append(max(hs) - min(ls))
+        if len(rngs) == 14:
+            break
+    hs = [x for x in t.highs[:i] if x is not None]
+    ls = [x for x in t.lows[:i] if x is not None]
+    if len(rngs) == 14 and hs and ls:
+        adr = sum(rngs) / 14
+        used = (max(hs) - min(ls)) / adr if adr else 0
+        out.update(adr14=round(adr, 1), range_used_pct=round(100 * used, 0),
+                   trend_day=bool(i >= 21 and used >= 0.8))   # i>=21 means slot starts at/after 11:00
+    return out
+
+
 def refit(index_name, db=None):
     """Kept for compatibility: one champion/challenger pass."""
     return recalibrate_index(index_name, db)[0]
@@ -573,7 +609,6 @@ class HourlyForecaster:
             try:
                 from .greeks import implied_vol_and_greeks
                 days = self.engine._dte(st) if hasattr(self.engine, '_dte') else 1.0
-                days = expiry_day_iv_days(days, now)
                 step = chain.index.strike_step
                 atm = round(spot / step) * step
                 ivs = []
@@ -585,7 +620,6 @@ class HourlyForecaster:
                 iv = sum(ivs) / len(ivs) if ivs else None
             except Exception:                           # noqa: BLE001
                 iv = None
-        iv = self._carry_iv(st, now, spot, iv)
         shield_dir = st.direction if st.direction in ('CE', 'PE') else None
         shield_score = st.score if shield_dir else None
         if (now.hour, now.minute) < (9, 20):
@@ -593,23 +627,6 @@ class HourlyForecaster:
             # (first live score of the day lands at 09:20), so the 09:15 forecasts ignore it.
             shield_dir, shield_score = None, None
         return spot, iv, shield_dir, shield_score
-
-    def _carry_iv(self, st, now, spot, iv):
-        """Remember the last good ATM IV per index; when this read has none (option chain not
-        polled in the last 60 s) but the spot is fresh, reuse one read at most IV_CARRY_SEC ago
-        on the same day. Never invents an IV: no recent good read -> None, as before."""
-        carry = getattr(self, '_iv_carry', None)
-        if carry is None:
-            carry = self._iv_carry = {}
-        key = id(st)
-        if iv is not None and M.finite(iv):
-            carry[key] = (iv, now)
-            return iv
-        last = carry.get(key)
-        if spot and last is not None and last[1].date() == now.date() \
-                and 0 <= (now - last[1]).total_seconds() <= IV_CARRY_SEC:
-            return last[0]
-        return None
 
     def ensure_forecast(self, name, st, slot, now):
         start, end = slot
@@ -704,6 +721,14 @@ class HourlyForecaster:
         audit.log('hourly_forecast_made', index=name, slot=label, late=late, anchor=f.anchor,
                   direction=f.direction, prob_up=f.prob_up, projected_pct=f.projected_pct,
                   band_pts=f.band_pts, n_eff=f.n_eff)
+        if name == 'NIFTY':                             # ROOM-SHADOW v1: record only, never alters f
+            try:
+                rs = room_shadow(days, di, i, n, f.projected_pts)
+                if rs:
+                    audit.log('forecast_room_shadow', index=name, day=day.isoformat(), slot=label,
+                              direction=f.direction, **rs)
+            except Exception as exc:                    # noqa: BLE001 - shadow must never block a slot
+                audit.log('forecast_room_shadow_error', error=str(exc)[:200])
         return f
 
     def update_actuals(self, name, now, token=None, give_up=False):
