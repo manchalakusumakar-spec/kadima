@@ -47,7 +47,11 @@ SPOT_AHEAD_OK_SEC = 30
 FINALIZE_GIVE_UP_SEC = 900   # 15 min after the slot: score it, or mark it incomplete
 # 2026-10-20 scoring integrity: only a closed candle that starts exactly at the target bar
 # may enter accuracy scoring. A provisional (unclosed) value is shown, never scored.
-VERIFIED_SOURCES = ('closed_5m', 'closed_1m')
+# 29-Dec: a feed reconnect (09:49:56-09:50:09) left the 09:45 bar unclosed for good. A bar the
+# market has traded past (a later one-minute bar of the same session has closed) can no longer
+# change: its stored close is final and scored as SEALED_5M.
+SEALED_5M = 'sealed_5m'
+VERIFIED_SOURCES = ('closed_5m', 'closed_1m', SEALED_5M)
 PROVISIONAL = 'provisional'
 # A closed candle this many points or more from the path in force publishes a revised
 # path (display only). The original rows stay as issued and remain the only thing scored.
@@ -242,6 +246,18 @@ def candle_close(token, start, interval, closed_only=True):
     return r['close'] if r and M.finite(r['close']) else None
 
 
+def bar_sealed(token, start, interval):
+    """True when a one-minute bar starting at or after this bar's end, on the same day, has closed:
+    ticks have arrived past the bar, so its stored close is final even though the bar itself was
+    never marked closed (29-Dec: the feed reconnected at 09:49:56 and the builders started over)."""
+    end = start + timedelta(minutes=interval)
+    r = storage.conn().execute(
+        'SELECT 1 FROM candles WHERE token=? AND interval=1 AND closed=1 AND start_ts>=? AND start_ts<? LIMIT 1',
+        (token, end.isoformat(), (start.replace(hour=0, minute=0, second=0, microsecond=0)
+                                  + timedelta(days=1)).isoformat())).fetchone()
+    return r is not None
+
+
 def candle_bar(token, start):
     """The 5-minute bar starting at `start` for the panel's candles (display only)."""
     r = storage.conn().execute(
@@ -295,7 +311,8 @@ def actual_at(token, ts, now):
     """(price, source) at a 5-minute mark: close of the bar ending exactly there.
 
     source is 'closed_5m' / 'closed_1m' for a closed candle starting exactly at the
-    target bar (scorable), or PROVISIONAL for the last stored price of a bar that never
+    target bar (scorable), SEALED_5M for an unclosed 5-minute bar the market has already
+    traded past (scorable, 29-Dec), or PROVISIONAL for the last stored price of a bar that never
     closed (display only: a bar closes on the next tick, which may never come).
     """
     if (ts.hour, ts.minute) == (15, 30):
@@ -315,8 +332,10 @@ def actual_at(token, ts, now):
     if a is not None:
         return a, 'closed_1m'
     if now >= ts + timedelta(seconds=60):
-        a = (candle_close(token, ts - timedelta(minutes=5), 5, closed_only=False)
-             or candle_close(token, ts - timedelta(minutes=1), 1, closed_only=False))
+        a = candle_close(token, ts - timedelta(minutes=5), 5, closed_only=False)
+        if a is not None and bar_sealed(token, ts - timedelta(minutes=5), 5):
+            return a, SEALED_5M
+        a = a or candle_close(token, ts - timedelta(minutes=1), 1, closed_only=False)
         if a is not None:
             return a, PROVISIONAL
     return None, None
