@@ -1,0 +1,33 @@
+ITEM: 20261230-forecast-autofix  (FORECAST: DAY PATH FROZE AFTER THE 13:48-15:05 FEED OUTAGE)
+
+WHAT: kadima/day_forecast.py only (forecast code). reforecast() passes over a day-path point once a
+  LATER point has a verified price and the point is GAP_SKIP_SEC (300 s) old; a milestone missed in
+  the gap is passed over too. While nothing later is verified the path still waits as before.
+  No Gamma Blast, CAS, Shield, stop-loss, order, login or weight change. feed.py / candles.py
+  (shared with trading) NOT touched. No other index logic touched.
+
+WHY: 30-Dec 13:48:10-15:05:35 the tick feed was silent (ws "Connection closed", 70+ failed
+  reconnects; ended by the 15:05 restart). No NIFTY candle for 13:50 ... 15:05. The day path judges
+  candles in order and waited for the 13:50 point all afternoon: no 14:15 / 15:15 milestone and no
+  deviation reforecast after 13:45 while 15:15-15:30 ran up to 95 pts from the path.
+
+REPLAY 30-Dec (DB copies, no live engine): day reforecasts 20 -> 22 (15:15 milestone, 15:25
+  deviation); path-in-force worst miss 84.6 -> 62.7 pts; after 15:05 mean miss 39.8 -> 29.0 pts;
+  original day MAE unchanged (172.06). Not worse on any measure.
+
+PR: https://github.com/manchalakusumakar-spec/kadima/pull/73  (draft, branch claude/forecast-autofix-20261230)
+
+FILES (before = current live sha256):
+  kadima/day_forecast.py  before 463770df7bb2cafae86258b1c02880a8850349e4bde71a636400e101c5461994
+                          after  b38227510f10b3dc86e9a52d4d4cb25270c6bbbde5ab2aa1ed4198be8d11585b
+  (gates also require live hourly_forecast.py 5bcb9a8f... OR 057b98ce... (the 29-Dec item),
+   hourly_forecast_model.py 373fca5d..., live_forecast.py d559a256...)
+ORDER: independent of 20261229-forecast-autofix (that item gates on day_forecast.py 463770df, so
+  run 20261229 FIRST if both are approved; queue order by name does this).
+RESTART: kadima
+TEST: bash run_test.sh   (temp copy of live code + this file, temp DATA_DIR: test_forecast_autofix_20261230
+  (fails on the live file), test_hourly_forecast, test_forecast_manual_buy). Full suite result is in the PR.
+DEPLOY: bash deploy.sh --no-restart      ROLLBACK: bash deploy.sh --rollback
+
+approval: standing approval for forecast BUG/DATA fixes, Kusumakar 5-Dec-2026; installs only at the 08:00
+  deploy after his YES.

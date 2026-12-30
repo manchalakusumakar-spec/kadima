@@ -47,6 +47,12 @@ DEV_MIN_PTS, DEV_MAX_PTS = 5.0, 5.0  # 04-Nov: Kusumakar's 5-pt reforecast rule 
 ATR_BARS = 12
 ON_TIME_SEC = 120
 GIVE_UP_SEC = 900                            # score by 15:45 with what is recorded
+# 30-Dec: the tick feed was down 13:48-15:05; the 13:50 ... 15:05 points never got a price, and
+# because candles are judged in order the day path stayed frozen after 13:45 (no 14:15 / 15:15
+# milestone, no deviation reforecast while 15:15-15:30 ran up to 95 pts from it). A point is passed
+# over once a LATER point has a verified price and the point is GAP_SKIP_SEC old (the market has
+# moved on; no price will come for it). A missed milestone is passed over the same way.
+GAP_SKIP_SEC = 300
 MODEL_TAG = 'day-1.1'
 ANCHOR_0920 = True                           # 13-Nov switches (False = the 05-Nov behaviour)
 FAST_REFORECAST = True
@@ -409,6 +415,11 @@ class DayForecaster:
         fast_until = k_of(FAST_UNTIL)
         fast_thr = None
         prev_side = 0                                # +1 / -1 if the previous candle was beyond the limit
+
+        def gap(k, mark):                            # 30-Dec: no price will come for this point
+            return ((now - mark).total_seconds() >= GAP_SKIP_SEC
+                    and any(HF.verified(q) for kk, q in by_k.items() if kk > k))
+
         for k in range(last_k + 1, STEPS):
             mark = ts_of(day, k)
             if now < mark:
@@ -422,10 +433,16 @@ class DayForecaster:
                 if anchor is None and p is not None and HF.verified(p):
                     anchor = p['actual']
                 if anchor is None:
+                    if gap(k, mark):
+                        prev_side = 0        # milestone missed in a feed gap: go on to later candles
+                        continue
                     return None              # wait for the milestone's price
                 dev = round(anchor - active[k], 2) if k in active else None
                 return self._publish(name, st, token, day, k, 'milestone', anchor, dev, None, now, revs, rows)
             if p is None or not HF.verified(p):
+                if gap(k, mark):
+                    prev_side = 0            # no price will come (feed gap): judge the later candles
+                    continue
                 return None                  # candles are judged in order; wait for this one
             thr = threshold_pts(token, mark, self.db)
             dev = round(p['actual'] - active[k], 2)
