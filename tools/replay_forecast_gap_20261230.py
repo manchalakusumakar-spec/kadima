@@ -40,7 +40,7 @@ for p in a:                                            # path in force when each
     if p['ts'][11:16] >= '15:05':
         late.append(e)
 r = c.execute("SELECT status, mae_pts FROM day_forecasts WHERE day=?", (d,)).fetchone()
-print(json.dumps(dict(day_revisions=len(revs), last_rev=revs[-1]['trigger_ts'][11:16] if revs else None,
+print(json.dumps(dict(db=db, day_revisions=len(revs), last_rev=revs[-1]['trigger_ts'][11:16] if revs else None,
                       after_1345=[(v['kind'], v['trigger_ts'][11:16]) for v in revs if v['trigger_ts'][11:16] > '13:45'],
                       day_inforce_mae=round(sum(inf) / len(inf), 1) if inf else None,
                       day_inforce_over5=sum(x > 5 for x in inf), day_inforce_max=round(max(inf), 1) if inf else None,
